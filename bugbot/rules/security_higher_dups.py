@@ -2,6 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import re
 from datetime import datetime, timedelta
 
 from libmozdata.bugzilla import Bugzilla
@@ -19,6 +20,10 @@ SEC_RANK = {
     "sec-high": 3,
     "sec-critical": 4,
 }
+
+
+# What the needinfo comment says about the rating it suggests.
+SUGGESTION = re.compile(r"increasing the security rating of this bug to `(sec-\w+)`")
 
 
 def get_rating(keywords):
@@ -89,6 +94,11 @@ class SecurityHigherDuplicates(BzCleaner):
             bugdata=bugs,
         ).wait()
 
+        self._drop_already_suggested(bugs)
+        for bugid in list(bugs):
+            if not self.add_auto_ni(bugid, bugs[bugid]["ni"]):
+                del bugs[bugid]
+
         self.extra_ni = bugs
 
         return bugs
@@ -120,13 +130,43 @@ class SecurityHigherDuplicates(BzCleaner):
                 if dup_bug["cf_last_resolved"] > change_time
             ]
 
-        if duplicates and self.add_auto_ni(bugid, utils.get_mail_to_ni(bug)):
+        if duplicates:
             data[bugid]["duplicates"] = duplicates
             data[bugid]["suggested_rating"] = max(
                 (dup_bug["rating"] for dup_bug in duplicates), key=SEC_RANK.get
             )
+            data[bugid]["ni"] = utils.get_mail_to_ni(bug)
         else:
             del data[bugid]
+
+    def _drop_already_suggested(self, bugs):
+        """Drop bugs where the bot already suggested the current rating or higher.
+
+        Only a new duplicate with an even higher rating makes the bug worth
+        suggesting again; a weaker suggestion, such as after the higher duplicate
+        ages out of the window, is not a reason to follow up.
+        """
+
+        bot_accounts = utils.get_config("common", "bot_bz_mail")
+
+        def comment_handler(bug, bugid, data):
+            bugid = str(bugid)
+            suggested = SEC_RANK[data[bugid]["suggested_rating"]]
+            for comment in bug["comments"]:
+                # A person quoting the bot's wording is not a suggestion.
+                if comment["creator"] not in bot_accounts:
+                    continue
+                for rating in SUGGESTION.findall(comment["text"]):
+                    if SEC_RANK.get(rating, -1) >= suggested:
+                        del data[bugid]
+                        return
+
+        Bugzilla(
+            bugids=list(bugs),
+            commenthandler=comment_handler,
+            commentdata=bugs,
+            comment_include_fields=["text", "creator"],
+        ).get_data().wait()
 
     def get_extra_for_needinfo_template(self):
         return self.extra_ni
@@ -149,10 +189,6 @@ class SecurityHigherDuplicates(BzCleaner):
             "v2": "core-security",
             "f3": "duplicates",
             "o3": "isnotempty",
-            "n4": 1,
-            "f4": "longdesc",
-            "o4": "casesubstring",
-            "v4": "could you consider increasing the security rating of this bug to",
             # Linking a duplicate adds a comment here, so it bumps delta_ts. Keep
             # the window in line with the duplicate cutoff in get_bugs.
             "f5": "delta_ts",
